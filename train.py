@@ -207,8 +207,11 @@ import time
 
 train_loader = DataLoaderLite(B=16, T=1024)
 
+torch.set_float32_matmul_precision('high')
+
 model = GPT(GPTConfig())
 model.to(device)
+model = torch.compile(model)
 #logits, loss  = model(x,y) 
 
 optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4)
@@ -217,7 +220,9 @@ for i in range(50):
     x, y =train_loader.next_batch()
     x, y = x.to(device), y.to(device)
     optimizer.zero_grad()
-    logits, loss  = model(x,y)
+    with torch.autocast(device_type=device, dtype=torch.bfloat16):
+        logits, loss  = model(x,y)
+         
     loss.backward()
     optimizer.step()
     torch.cuda.synchronize()
