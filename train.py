@@ -157,22 +157,38 @@ if torch.cuda.is_available():
 
 print(f"using device {device}")
 
-num_return_sequences = 5
-max_length = 30
-
-#model = GPT.from_pretrained('gpt2')
-model = GPT(GPTConfig())
-model.eval()
-model.to(device)
 
 import tiktoken
 enc = tiktoken.get_encoding('gpt2')
-tokens = enc.encode("Hello, how are you today?")
-tokens = torch.tensor(tokens, dtype=torch.long)
-tokens = tokens.unsqueeze(0).repeat(num_return_sequences, 1)
-x = tokens.to('cuda')
+with open("input.txt", "r") as f:
+    text = f.read()
+text = text[:1000]
+tokens = enc.encode(text)
+B, T = 4, 32
+buf = torch.tensor(tokens[:B*T + 1])
+buf  = buf.to(device)
+x = buf[:-1].view(B,T)
+y = buf[1:].view(B,T)
 
 
+model = GPT(GPTConfig())
+model.to(device)
+#logits, loss  = model(x,y) 
+
+optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4)
+
+for i in range(50):
+    optimizer.zero_grad()
+    logits, loss  = model(x,y)
+    loss.backward()
+    optimizer.step()
+    print(f"step {i}, loss: {loss.item()}")
+
+import sys; sys.exit(0)
+
+max_length = 30
+num_return_sequence = 5
+model.eval()
 while x.size(1) < max_length:
     with torch.no_grad():
         logits, loss = model(x)
