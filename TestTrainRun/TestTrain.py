@@ -280,7 +280,7 @@ import time
 enc = tiktoken.get_encoding("gpt2")
 
 total_batch_size = 524288 #2**19, 0.5M, in number tokens
-B= 64
+B= 8
 T = 1024
 assert total_batch_size % (B * T * ddp_world_size) == 0, "make sure total_batch_size is divisible by B + T"
 grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
@@ -295,17 +295,19 @@ torch.set_float32_matmul_precision('high')
 
 model = GPT(GPTConfig(vocab_size=50304))
 model.to(device)
-use_compile = False
+raw_model = model
+
+use_compile = True
 if use_compile:
     model = torch.compile(model)
 if ddp: 
     model = DDP(model, device_ids = [ddp_local_rank])
-raw_model = model.module if ddp else model
+
 
 max_lr = 6e-4
 min_lr = max_lr * 0.1
-warmup_steps = 715
-max_steps = 19073 #Data 10B and batch size is 0.5M, 1 epoch 
+warmup_steps = 20
+max_steps =  500
 def get_lr(it):
     if it < warmup_steps:
         return max_lr * (it+1)/warmup_steps
@@ -325,11 +327,15 @@ log_file = os.path.join(log_dir, f"log.txt")
 with open(log_file, "w") as f: # open for writing to clear the file
     pass
 
+use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()              
+amp_dtype = torch.bfloat16 if use_bf16 else torch.float16                           
+scaler = torch.amp.GradScaler('cuda', enabled=(device_type == 'cuda' and not use_bf16))  
+
 for step in range(max_steps):
     t0 = time.time()
     last_step = (step == max_steps - 1)
 
-    if step % 250 == 0 or last_step:
+    if step % 100 == 0 or last_step:
         model.eval()
         val_loader.reset()
         with torch.no_grad():
@@ -338,7 +344,7 @@ for step in range(max_steps):
             for _ in range(val_loss_steps):
                 x, y = val_loader.next_batch()
                 x, y = x.to(device), y.to(device)
-                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                with torch.autocast(device_type=device_type, dtype=amp_dtype):
                     logits, loss = model(x, y)
                 loss = loss / val_loss_steps
                 val_loss_accum += loss.detach()
@@ -362,7 +368,8 @@ for step in range(max_steps):
                 torch.save(checkpoint, checkpoint_path)
 
     # once in a while evaluate hellaswag
-    if (step % 250 == 0 or last_step) and (not use_compile):
+    if step % 100 == 0 or last_step:
+        raw_model.eval()
         num_correct_norm = 0
         num_total = 0
         for i, example in enumerate(iterate_examples("val")):
@@ -375,8 +382,8 @@ for step in range(max_steps):
             mask = mask.to(device)
             # get the logits
             with torch.no_grad():
-                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-                    logits, loss = model(tokens)
+                with torch.autocast(device_type=device_type, dtype=amp_dtype):
+                    logits, loss =raw_model(tokens)
                 pred_norm = get_most_likely_row(tokens, mask, logits)
             num_total += 1
             num_correct_norm += int(pred_norm == label)
@@ -395,8 +402,8 @@ for step in range(max_steps):
                 f.write(f"{step} hella {acc_norm:.4f}\n")
 
     # once in a while generate from the model (except step 0, which is noise)
-    if ((step > 0 and step % 250 == 0) or last_step) and (not use_compile):
-        model.eval()
+    if (step > 0 and step % 100 == 0) or last_step:
+        raw_model.eval()
         num_return_sequences = 4
         max_length = 32
         tokens = enc.encode("Hello, I'm a language model,")
@@ -406,13 +413,10 @@ for step in range(max_steps):
         sample_rng = torch.Generator(device=device)
         sample_rng.manual_seed(42 + ddp_rank)
         while xgen.size(1) < max_length:
-            # forward the model to get the logits
             with torch.no_grad():
-                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-                    logits, loss = model(xgen) # (B, T, vocab_size)
-                # take the logits at the last position
-                logits = logits[:, -1, :] # (B, vocab_size)
-                # get the probabilities
+                with torch.autocast(device_type=device_type, dtype=amp_dtype):
+                    logits, loss = raw_model(xgen) 
+                logits = logits[:, -1, :] 
                 probs = F.softmax(logits, dim=-1)
                 # do top-k sampling of 50 (huggingface pipeline default)
                 # topk_probs here becomes (5, 50), topk_indices is (5, 50)
@@ -439,18 +443,20 @@ for step in range(max_steps):
         x, y = x.to(device), y.to(device)
         if ddp:
             model.require_backward_grad_sync = (micro_step == grad_accum_steps - 1 )
-        with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+        with torch.autocast(device_type=device_type, dtype=amp_dtype):
             logits, loss  = model(x,y)
         loss = loss / grad_accum_steps
         loss_accum += loss.detach()
-        loss.backward()
+        scaler.scale(loss).backward()
     if ddp:
         dist.all_reduce(loss_accum, op=dist.ReduceOp.AVG)
+    scaler.unscale_(optimizer)
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     lr = get_lr(step)
     for param_group in optimizer.param_groups:
         param_group['lr'] = lr
-    optimizer.step()
+    scaler.step(optimizer)
+    scaler.update()
     if device_type == "cuda":
         torch.cuda.synchronize()
     t1 = time.time()
