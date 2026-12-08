@@ -268,17 +268,16 @@ else:
     ddp_local_rank = 0
     ddp_world_size = 1
     master_process = True
-    
+    device = "cpu"
     if torch.cuda.is_available():
-        device = 'cuda'
-
-print(f"using device {device}")
+        device = "cuda"
+    print(f"using device: {device}")
 
 device_type = 'cuda' if device.startswith('cuda') else 'cpu'
 import time
 
-total_batch_size = 524288
-B= 16
+total_batch_size = 524288 #2**19, 0.5M, in number tokens
+B= 64
 T = 1024
 assert total_batch_size % (B * T * ddp_world_size) == 0, "make sure total_batch_size is divisible by B + T"
 grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
@@ -286,30 +285,29 @@ if master_process:
     print(f"Total desired batch size: {total_batch_size}")
     print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
 
-print("GPU: ", ddp_rank)
-
-train_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size)
+train_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split = "train")
+val_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split="val")
 
 torch.set_float32_matmul_precision('high')
 
 model = GPT(GPTConfig(vocab_size=50304))
 model.to(device)
-model = torch.compile(model)
-
+use_complie = False
+if use_complie:
+    model = torch.compile(model)
 if ddp: 
     model = DDP(model, device_ids = [ddp_local_rank])
 raw_model = model.module if ddp else model
 
 max_lr = 6e-4
 min_lr = max_lr * 0.1
-warmup_steps = 10
-max_steps = 50
+warmup_steps = 715
+max_steps = 19073 #Data 10B and batch size is 0.5M, 1 epoch 
 def get_lr(it):
     if it < warmup_steps:
         return max_lr * (it+1)/warmup_steps
     if it > max_steps:
         return min_lr
-
     decay_ratio = (it - warmup_steps)/(max_steps - warmup_steps)
     assert 0 <= decay_ratio <= 1
     coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
@@ -318,8 +316,16 @@ def get_lr(it):
 #optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, betas=(0.9, 0.95), eps= 1e-8)
 optimizer = raw_model.configure_optimizers(weight_decay = 0.1, learning_rate = 6e-4, device = device)
 
-for step in range(50):
+log_dir = "log"
+os.makedirs(log_dir, exist_ok=True)
+log_file = os.path.join(log_dir, f"log.txt")
+with open(log_file, "w") as f: # open for writing to clear the file
+    pass
+
+for step in range(max_steps):
     t0 = time.time()
+    last_step = (step == max_steps - 1)
+
     optimizer.zero_grad()
     loss_accum = 0.0
     for micro_step in range(grad_accum_steps):
