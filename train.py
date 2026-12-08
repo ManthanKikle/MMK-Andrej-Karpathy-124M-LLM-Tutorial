@@ -325,7 +325,8 @@ with open(log_file, "w") as f: # open for writing to clear the file
 for step in range(max_steps):
     t0 = time.time()
     last_step = (step == max_steps - 1)
-
+    
+    model.train()
     optimizer.zero_grad()
     loss_accum = 0.0
     for micro_step in range(grad_accum_steps):
@@ -345,34 +346,16 @@ for step in range(max_steps):
     for param_group in optimizer.param_groups:
         param_group['lr'] = lr
     optimizer.step()
-    torch.cuda.synchronize()
+    if device_type == "cuda":
+        torch.cuda.synchronize()
     t1 = time.time()
-    dt = (t1 -t0)*1000
+    dt = (t1 -t0)
     tokens_processed = train_loader.B * train_loader.T * grad_accum_steps * ddp_world_size
-    tokens_per_sec = (train_loader.B * train_loader.T)/(t1 - t0)
+    tokens_per_sec = tokens_processed/dt
     if master_process:
-        print(f"step {step} | loss: {loss_accum.item()} | norms: {norm:.4f} | dt: {dt:.2f}ms | tok/sec: {tokens_per_sec}")
-
+        print(f"step {step:5d} | loss: {loss_accum.item():.6f} | lr {lr:.4e}| norms: {norm:.4f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
+        with open(log_file, "a") as f:
+            f.write(f"{step} train {loss_accum.item():.6f}\n")
 if ddp:
     destroy_process_group()
 
-import sys; sys.exit(0)
-
-max_length = 30
-num_return_sequence = 5
-model.eval()
-while x.size(1) < max_length:
-    with torch.no_grad():
-        logits, loss = model(x)
-        logits = logits[:,-1,:]
-        probs = F.softmax(logits, dim=-1)
-        topk_probs, topk_indices = torch.topk(probs,50, dim=-1)
-        ix = torch.multinomial(topk_probs,1)
-        xcol = torch.gather(topk_indices, -1, ix)
-        x = torch.cat((x,xcol), dim=1)
-
-
-for i in range(num_return_sequences):
-    tokens = x[i, :max_length].tolist()
-    decoded = enc.decode(tokens)
-    print(">", decoded)
