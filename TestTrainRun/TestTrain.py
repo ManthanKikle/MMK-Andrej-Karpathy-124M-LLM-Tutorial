@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from hellaswag import render_example, iterate_examples
 import inspect
 import torch
 import torch.nn as nn
@@ -92,7 +93,7 @@ class GPT(nn.Module):
             std = 0.02
             if hasattr(module, 'NANOGPT_SCALE_INIT'):
                 std *= (2 * self.config.n_layer) ** -0.5
-            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            torch.nn.init.normal_(module.weight, mean=0.0, std=std)
             if module.bias is not None:
                 torch.nn.init.zeros_(module.bias)
         elif isinstance(module, nn.Embedding):
@@ -229,7 +230,7 @@ class DataLoaderLite:
         if self.current_position + (B * T * self.num_processes + 1) > len(self.tokens):
             self.current_shard = (self.current_shard + 1) % len(self.shards)
             self.tokens = load_tokens(self.shards[self.current_shard])
-            self.current_position = B * T * self.pr 
+            self.current_position = B * T * self.process_rank
         return x, y
 
 def get_most_likely_row(tokens, mask, logits):
@@ -276,6 +277,8 @@ else:
 device_type = 'cuda' if device.startswith('cuda') else 'cpu'
 import time
 
+enc = tiktoken.get_encoding("gpt2")
+
 total_batch_size = 524288 #2**19, 0.5M, in number tokens
 B= 64
 T = 1024
@@ -292,8 +295,8 @@ torch.set_float32_matmul_precision('high')
 
 model = GPT(GPTConfig(vocab_size=50304))
 model.to(device)
-use_complie = False
-if use_complie:
+use_compile = False
+if use_compile:
     model = torch.compile(model)
 if ddp: 
     model = DDP(model, device_ids = [ddp_local_rank])
